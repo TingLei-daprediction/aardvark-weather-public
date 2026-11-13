@@ -340,6 +340,7 @@ class BackgroundInputTests(unittest.TestCase):
         trainer.save_path = str(self.root)
         trainer.background_normalization = manifest
         trainer.background_norm_manifest = None
+        trainer.target_normalization = None
         trainer._save_last_checkpoint(2, 1.0)
         path = self.root / "checkpoint_last"
         saved = torch.load(path, map_location="cpu")
