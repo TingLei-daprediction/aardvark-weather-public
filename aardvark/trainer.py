@@ -40,6 +40,7 @@ class DDPTrainer:
         resume_training=False,
         tune_film=False,
         background_norm_manifest=None,
+        inference_only=False,
     ):
         self.rank = rank
         self.model = model
@@ -52,6 +53,12 @@ class DDPTrainer:
         self.best_loss = 1000
         self.test_loader = test_loader
         self.resume_training = resume_training
+        if inference_only and (
+            resume_training or not os.path.isfile(weights_path or "")
+        ):
+            raise ValueError(
+                "inference_only requires a checkpoint file and no resume_training"
+            )
 
         self.background_normalization = getattr(
             train_loader.dataset, "background_normalization", None
@@ -98,6 +105,9 @@ class DDPTrainer:
             raise ValueError("resume_training requires a readable checkpoint file")
         self.model = self.model.to(rank)
         self.model = DDP(self.model, device_ids=[rank], find_unused_parameters=True)
+
+        if inference_only:
+            return
 
         if self.model.module.decoder == "vit":
             self.opt = torch.optim.AdamW(

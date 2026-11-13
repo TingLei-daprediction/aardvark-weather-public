@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import json
 from pathlib import Path
 
 import numpy as np
@@ -37,12 +38,18 @@ def plot(args, train_mean, val_mean, batch_series, out_path):
         if args.plot_batches and batch_series.size:
             plt.plot(batch_series, label="batch_loss", alpha=0.4)
         if train_mean.size:
-            plt.plot(train_mean, label="train_loss", linewidth=2)
+            plt.plot(
+                np.arange(1, len(train_mean) + 1),
+                train_mean,
+                label="train_loss",
+                linewidth=2,
+            )
     else:
         if train_mean.size:
             plt.plot(train_mean, label="train_loss")
     if val_mean.size:
-        plt.plot(val_mean, label="val_loss")
+        epochs = np.arange(len(val_mean)) + (1 if args.err_file else 0)
+        plt.plot(epochs, val_mean, label="val_loss")
     plt.xlabel("Epoch")
     plt.ylabel("Loss")
     plt.title("Mean Loss per Epoch (complete epochs)")
@@ -50,6 +57,53 @@ def plot(args, train_mean, val_mean, batch_series, out_path):
     plt.tight_layout()
     plt.savefig(out_path, dpi=150)
     print(f"Wrote {out_path}")
+
+
+def plot_physical_metrics(log_path, out_path):
+    """Plot physical validation RMSE; keep the last record for each epoch.
+
+    The initial evaluation and first trained epoch both use epoch=0 in logs.
+    Keeping the last record omits the initial evaluation and aligns the curves
+    with the one-based '[INFO] epoch' summaries.
+    """
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    records = {}
+    marker = "[physical analysis RMSE] "
+    for line in log_path.read_text(errors="ignore").splitlines():
+        if marker in line:
+            record = json.loads(line.split(marker, 1)[1])
+            records[int(record["epoch"])] = record
+    if not records:
+        raise RuntimeError("No physical analysis RMSE records found in log.")
+    epochs = sorted(records)
+    channels = records[epochs[0]]["channel_order"]
+    units = {"tas": "K", "sh": "kg/kg", "psl": "Pa", "u": "m/s", "v": "m/s"}
+    fig, axes = plt.subplots(len(channels), 1, figsize=(10, 12), sharex=True)
+    axes = np.atleast_1d(axes)
+    for channel, ax in zip(channels, axes):
+        values = [
+            records[e]["rmse"][records[e]["channel_order"].index(channel)]
+            for e in epochs
+        ]
+        ax.plot(np.array(epochs) + 1, values, marker="o" if len(epochs) == 1 else None)
+        ax.set_ylabel(f"{channel} ({units.get(channel, 'physical units')})")
+        ax.grid(alpha=0.3)
+    if len(epochs) == 1:
+        axes[-1].set_xticks([epochs[0] + 1], ["Evaluation"])
+        fig.suptitle(
+            "Physical analysis RMSE (single evaluation; uniform spatial weighting)"
+        )
+    else:
+        axes[-1].set_xlabel("Epoch (1-based)")
+        fig.suptitle("Validation physical analysis RMSE (uniform spatial weighting)")
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+    print(f"Wrote {out_path} ({len(epochs)} epochs)")
 
 
 def main():
@@ -72,6 +126,11 @@ def main():
         help="When using --err_file, also plot per-batch loss points.",
     )
     parser.add_argument(
+        "--physical_out",
+        help="Also plot per-channel physical analysis RMSE from --err_file. "
+        "Filename is relative to the log directory unless absolute.",
+    )
+    parser.add_argument(
         "--out",
         default="epoch_losses.png",
         help="Output plot filename",
@@ -82,6 +141,8 @@ def main():
         err_path = Path(args.err_file)
         if not err_path.exists():
             raise FileNotFoundError(err_path)
+        if args.physical_out:
+            plot_physical_metrics(err_path, err_path.parent / args.physical_out)
         import re
 
         raw = err_path.read_text(errors="ignore")

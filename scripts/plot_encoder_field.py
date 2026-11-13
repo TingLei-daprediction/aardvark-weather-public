@@ -19,12 +19,14 @@ import numpy as np
 try:
     import cartopy.crs as ccrs
     import cartopy.feature as cfeature
+
     HAS_CARTOPY = True
 except ImportError:
     HAS_CARTOPY = False
 
 try:
     from metpy.plots import USCOUNTIES
+
     HAS_METPY_COUNTIES = True
 except ImportError:
     HAS_METPY_COUNTIES = False
@@ -78,7 +80,9 @@ def infer_channel_info(channel: int, n_channels: int) -> Tuple[str, str]:
         desc = f"{short_name}{level} ({long_name} {level} hPa)"
         return code, desc
 
-    if n_channels == 30 and pressure_count <= channel < pressure_count + len(SURFACE_VARS):
+    if n_channels == 30 and pressure_count <= channel < pressure_count + len(
+        SURFACE_VARS
+    ):
         short_name, long_name = SURFACE_VARS[channel - pressure_count]
         return short_name, f"{short_name} ({long_name})"
 
@@ -91,7 +95,12 @@ def sanitize_filename(name: str) -> str:
     return re.sub(r"_+", "_", name).strip("_").lower()
 
 
-def load_pair(run_dir: Path, rank: Optional[str], pred_file: Optional[str], target_file: Optional[str]):
+def load_pair(
+    run_dir: Path,
+    rank: Optional[str],
+    pred_file: Optional[str],
+    target_file: Optional[str],
+):
     if pred_file or target_file:
         if not pred_file or not target_file:
             raise ValueError("--pred_file and --target_file must be provided together")
@@ -129,7 +138,13 @@ def load_pair(run_dir: Path, rank: Optional[str], pred_file: Optional[str], targ
     )
 
 
-def load_grid_coordinates(grid_dir: Path) -> Tuple[Optional[Tuple[float, float, float, float]], Optional[np.ndarray], Optional[np.ndarray]]:
+def load_grid_coordinates(
+    grid_dir: Path,
+) -> Tuple[
+    Optional[Tuple[float, float, float, float]],
+    Optional[np.ndarray],
+    Optional[np.ndarray],
+]:
     """
     Loads 1D longitude (urma_x_ok.npy) and latitude (urma_y_ok.npy) coordinate arrays.
     Converts 0-360° longitude scale to -180..180° for Cartopy compatibility.
@@ -138,7 +153,9 @@ def load_grid_coordinates(grid_dir: Path) -> Tuple[Optional[Tuple[float, float, 
     y_file = grid_dir / "urma_y_ok.npy"
 
     if not (x_file.exists() and y_file.exists()):
-        print(f"[WARN] Grid files {x_file.name} / {y_file.name} not found in {grid_dir}.")
+        print(
+            f"[WARN] Grid files {x_file.name} / {y_file.name} not found in {grid_dir}."
+        )
         return None, None, None
 
     lon_coords = np.load(x_file)
@@ -173,7 +190,9 @@ def align_to_channels_last(pred: np.ndarray, target: np.ndarray):
             target = np.moveaxis(target, 1, -1)
 
     if pred.shape != target.shape:
-        raise ValueError(f"shape mismatch after alignment: pred {pred.shape}, target {target.shape}")
+        raise ValueError(
+            f"shape mismatch after alignment: pred {pred.shape}, target {target.shape}"
+        )
     return pred, target
 
 
@@ -197,7 +216,9 @@ def add_geospatial_features(ax):
     ax.add_feature(cfeature.STATES, linewidth=0.6, edgecolor="black")
 
     if HAS_METPY_COUNTIES:
-        ax.add_feature(USCOUNTIES.with_scale("20m"), linewidth=0.3, edgecolor="gray", alpha=0.6)
+        ax.add_feature(
+            USCOUNTIES.with_scale("20m"), linewidth=0.3, edgecolor="gray", alpha=0.6
+        )
     else:
         counties = cfeature.NaturalEarthFeature(
             category="cultural",
@@ -222,8 +243,12 @@ def main():
         default=DEFAULT_GRID_DIR,
         help="Directory containing urma_x_ok.npy and urma_y_ok.npy coordinate files",
     )
-    parser.add_argument("--pred_file", help="Prediction .npy path or filename under --run_dir")
-    parser.add_argument("--target_file", help="Truth .npy path or filename under --run_dir")
+    parser.add_argument(
+        "--pred_file", help="Prediction .npy path or filename under --run_dir"
+    )
+    parser.add_argument(
+        "--target_file", help="Truth .npy path or filename under --run_dir"
+    )
     parser.add_argument(
         "--rank",
         help="Rank suffix to load, e.g. 0 for unnorm_preds_0.npy and unnorm_targets_0.npy",
@@ -234,7 +259,20 @@ def main():
         default=0,
         help="Index along the saved batch dimension. This is not a datetime.",
     )
-    parser.add_argument("--channel", type=int, required=True, help="ERA5 output channel index")
+    parser.add_argument(
+        "--channel", type=int, required=True, help="ERA5 output channel index"
+    )
+    parser.add_argument(
+        "--vmin", type=float, help="Fixed truth/prediction color minimum"
+    )
+    parser.add_argument(
+        "--vmax", type=float, help="Fixed truth/prediction color maximum"
+    )
+    parser.add_argument(
+        "--diff_limit",
+        type=float,
+        help="Fixed positive error color limit (symmetric about zero)",
+    )
     parser.add_argument(
         "--out",
         help="Output PNG path. If omitted, generated automatically based on field variable name.",
@@ -278,7 +316,9 @@ def main():
     pred, target = align_to_channels_last(pred, target)
 
     if pred.ndim != 4:
-        raise ValueError(f"Expected 4D arrays [sample, y, x, channel], got {pred.shape}")
+        raise ValueError(
+            f"Expected 4D arrays [sample, y, x, channel], got {pred.shape}"
+        )
     if not (0 <= args.sample_index < pred.shape[0]):
         raise ValueError(f"--sample_index must be in [0, {pred.shape[0] - 1}]")
     if not (0 <= args.channel < pred.shape[-1]):
@@ -306,11 +346,26 @@ def main():
         field_min = -1.0
         field_max = 1.0
     diff_lim = symmetric_limit(diff)
+    if args.vmin is not None:
+        field_min = args.vmin
+    if args.vmax is not None:
+        field_max = args.vmax
+    if field_min == field_max and args.vmin is None and args.vmax is None:
+        padding = max(1.0, abs(field_min) * 0.01)
+        field_min -= padding
+        field_max += padding
+    if not np.isfinite([field_min, field_max]).all() or field_min >= field_max:
+        raise ValueError("Field color limits must be finite with vmin < vmax")
+    if args.diff_limit is not None:
+        if not np.isfinite(args.diff_limit) or args.diff_limit <= 0:
+            raise ValueError("--diff_limit must be finite and positive")
+        diff_lim = args.diff_limit
 
     short_code, channel_desc = infer_channel_info(args.channel, pred.shape[-1])
     channel_name = args.title or channel_desc
 
     import matplotlib
+
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
@@ -326,7 +381,9 @@ def main():
         proj = None
         subplot_kwargs = {}
         if not HAS_CARTOPY:
-            print("[WARN] Cartopy not installed; plotting index axes without map borders.")
+            print(
+                "[WARN] Cartopy not installed; plotting index axes without map borders."
+            )
         else:
             print(
                 "[WARN] No grid coordinates loaded; plotting index axes without map borders. "
@@ -345,13 +402,19 @@ def main():
     if grid_extent:
         imshow_kwargs["extent"] = grid_extent
 
-    im0 = axes[0].imshow(truth, cmap="viridis", vmin=field_min, vmax=field_max, **imshow_kwargs)
+    im0 = axes[0].imshow(
+        truth, cmap="viridis", vmin=field_min, vmax=field_max, **imshow_kwargs
+    )
     axes[0].set_title("Truth")
 
-    im1 = axes[1].imshow(forecast, cmap="viridis", vmin=field_min, vmax=field_max, **imshow_kwargs)
+    im1 = axes[1].imshow(
+        forecast, cmap="viridis", vmin=field_min, vmax=field_max, **imshow_kwargs
+    )
     axes[1].set_title("Prediction")
 
-    im2 = axes[2].imshow(diff, cmap="bwr", vmin=-diff_lim, vmax=diff_lim, **imshow_kwargs)
+    im2 = axes[2].imshow(
+        diff, cmap="bwr", vmin=-diff_lim, vmax=diff_lim, **imshow_kwargs
+    )
     axes[2].set_title(f"Prediction - Truth\nRMSE={rmse:.6g}, Bias={bias:.6g}")
 
     for ax in axes:
@@ -377,7 +440,9 @@ def main():
         out_path = Path(args.out)
     else:
         var_tag = sanitize_filename(short_code)
-        out_path = run_dir / f"sample_{args.sample_index}_{var_tag}_ch{args.channel}.png"
+        out_path = (
+            run_dir / f"sample_{args.sample_index}_{var_tag}_ch{args.channel}.png"
+        )
 
     fig.savefig(out_path, dpi=args.dpi)
     plt.close(fig)
@@ -385,6 +450,9 @@ def main():
     print(f"Wrote {out_path}")
     print(f"pred_shape={pred.shape} target_shape={target.shape}")
     print(f"rmse={rmse:.6g} bias={bias:.6g}")
+    print(
+        f"field_color_limits=({field_min:.6g}, {field_max:.6g}) error_color_limit={diff_lim:.6g}"
+    )
 
 
 if __name__ == "__main__":

@@ -35,6 +35,7 @@ from grid_config import (
 )
 from month_manifest import format_months, read_month_manifest
 from physical_metrics import require_even_validation
+from inference import run_inference
 
 
 sys.path.append("../npw/data")
@@ -127,10 +128,11 @@ def main(rank, world_size, output_dir, args):
     """
     Primary training script for the encoder, processor and decoder modules.
     """
-    if args.assim_val_stride < 1:
+    if not args.inference_only and args.assim_val_stride < 1:
         raise ValueError("--assim_val_stride must be positive")
     if (
-        args.time_freq == "1H"
+        not args.inference_only
+        and args.time_freq == "1H"
         and args.assim_val_stride > 1
         and math.gcd(args.assim_val_stride, 24) != 1
     ):
@@ -224,36 +226,41 @@ def main(rank, world_size, output_dir, args):
             sample_stride=1,
             target_mode=args.target_mode,
             verify_increment_hashes=args.verify_increment_hashes,
+            include_physical_targets=args.inference_only,
         )
-        val_dataset = WeatherDatasetAssimilation(
-            device=device_name,
-            hadisd_mode="train",
-            start_date=args.assim_val_start_date,
-            end_date=args.assim_val_end_date,
-            lead_time=0,
-            era5_mode=args.era5_mode,
-            var_start=args.start_ind,
-            var_end=args.end_ind,
-            diff=bool(args.diff),
-            two_frames=bool(args.two_frames),
-            data_path=args.data_path,
-            aux_data_path=args.aux_data_path,
-            disable_igra=bool(args.disable_igra),
-            time_freq=args.time_freq,
-            obs_set=args.obs_set,
-            obs_norm_mode=args.obs_norm_mode,
-            background_mode=args.background_mode,
-            background_input=args.background_input,
-            selected_months=args.assim_val_months_resolved,
-            sample_stride=args.assim_val_stride,
-            include_physical_targets=True,
-            target_mode=args.target_mode,
-            verify_increment_hashes=args.verify_increment_hashes,
+        val_dataset = (
+            train_dataset
+            if args.inference_only
+            else WeatherDatasetAssimilation(
+                device=device_name,
+                hadisd_mode="train",
+                start_date=args.assim_val_start_date,
+                end_date=args.assim_val_end_date,
+                lead_time=0,
+                era5_mode=args.era5_mode,
+                var_start=args.start_ind,
+                var_end=args.end_ind,
+                diff=bool(args.diff),
+                two_frames=bool(args.two_frames),
+                data_path=args.data_path,
+                aux_data_path=args.aux_data_path,
+                disable_igra=bool(args.disable_igra),
+                time_freq=args.time_freq,
+                obs_set=args.obs_set,
+                obs_norm_mode=args.obs_norm_mode,
+                background_mode=args.background_mode,
+                background_input=args.background_input,
+                selected_months=args.assim_val_months_resolved,
+                sample_stride=args.assim_val_stride,
+                include_physical_targets=True,
+                target_mode=args.target_mode,
+                verify_increment_hashes=args.verify_increment_hashes,
+            )
         )
         # Eval-only datasets are timestamps to evaluate, not fitting months.
-        if args.epoch > 0:
+        if args.epoch > 0 and not args.inference_only:
             train_dataset.check_statistics_training_months()
-        if train_dataset.monthly:
+        if train_dataset.monthly and not args.inference_only:
             overlap = set(train_dataset._month_keys()) & set(val_dataset._month_keys())
             if overlap and not (
                 args.assim_train_months_resolved and args.assim_val_months_resolved
@@ -477,8 +484,15 @@ def main(rank, world_size, output_dir, args):
         assert_grid_files_consistent(args.model_data_path, args.data_path)
 
     # Instantiate loaders
-    train_sampler = DistributedSampler(train_dataset)
-    val_sampler = DistributedSampler(val_dataset)
+    if args.inference_only:
+        if not len(train_dataset):
+            raise ValueError("empty inference dataset")
+        # Disjoint indices: no padding, duplicate samples, or dropped final batch.
+        train_sampler = range(rank, len(train_dataset), world_size)
+        val_sampler = train_sampler
+    else:
+        train_sampler = DistributedSampler(train_dataset)
+        val_sampler = DistributedSampler(val_dataset)
 
     print(
         f"[INFO] train_dataset len={len(train_dataset)} "
@@ -516,11 +530,24 @@ def main(rank, world_size, output_dir, args):
         resume_training=bool(args.resume_training),
         tune_film=args.film,
         background_norm_manifest=args.background_norm_manifest,
+        inference_only=args.inference_only,
     )
 
     # Train model
 
-    trainer.train(n_epochs=args.epoch)
+    if args.inference_only:
+        # DDP forward synchronizes buffers. Uneven inference shards must call the
+        # underlying module so ranks can process different numbers of batches.
+        run_inference(
+            trainer.model.module,
+            train_loader,
+            lf,
+            os.path.join(output_dir, "inference"),
+            rank=rank,
+            world_size=world_size,
+        )
+    else:
+        trainer.train(n_epochs=args.epoch)
     destroy_process_group()
 
 
@@ -529,6 +556,12 @@ if __name__ == "__main__":
     parser.add_argument("--output_dir")
     parser.add_argument("--mode")
     parser.add_argument("--weights_dir")
+    parser.add_argument(
+        "--inference_only",
+        action="store_true",
+        help="Predict and save every monthly RTMA sample from the assimilation training "
+        "dates/months, with per-sample loss. No training; validation dates are ignored.",
+    )
     parser.add_argument(
         "--target_mode", choices=["analysis", "increment"], default="analysis"
     )
@@ -674,6 +707,32 @@ if __name__ == "__main__":
     parser.add_argument("--var", default=None)
     args = parser.parse_args()
 
+    if args.inference_only:
+        if (
+            args.mode != "assimilation"
+            or args.obs_set != "rtma_surface"
+            or args.time_freq not in ("1H", "15min")
+            or args.diff
+        ):
+            parser.error(
+                "--inference_only requires monthly RTMA assimilation: --mode assimilation "
+                "--obs_set rtma_surface --time_freq 1H (or 15min) --diff 0"
+            )
+        if args.resume_training:
+            parser.error("--inference_only cannot be combined with --resume_training")
+        if not os.path.isfile(args.weights_dir or ""):
+            parser.error(
+                "--inference_only requires --weights_dir to be a checkpoint file"
+            )
+        if args.batch_size < 1:
+            parser.error("--batch_size must be positive")
+        if args.assim_val_months_file:
+            parser.error(
+                "--inference_only uses --assim_train_months_file; omit --assim_val_months_file"
+            )
+        # This option never fits the supplied samples, regardless of --epoch.
+        args.epoch = 0
+
     if (
         args.assim_train_months_file or args.assim_val_months_file
     ) and args.mode != "assimilation":
@@ -720,6 +779,14 @@ if __name__ == "__main__":
     output_dir = args.output_dir
     if not os.path.exists(output_dir):
         os.mkdir(output_dir)
+
+    if args.inference_only:
+        inference_dir = os.path.join(output_dir, "inference")
+        if os.path.exists(inference_dir):
+            parser.error(
+                f"inference outputs already exist; use a new --output_dir: {inference_dir}"
+            )
+        os.makedirs(os.path.join(inference_dir, "samples"))
 
     # Keep the source manifests with the run in addition to recording their resolved values.
     for source, destination_name in (
