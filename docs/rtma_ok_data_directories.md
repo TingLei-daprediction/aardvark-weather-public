@@ -1,5 +1,15 @@
 # Aardvark RTMA-OK Hourly Encoder: Data Directory Specification
 
+> **Status note, 2026-11-13:** The July specification below is a historical
+> snapshot; its “PENDING” entries do not describe the current data tree.
+> See [the preprocessing handoff](rtma_ok_preprocessing_and_training_tests_handoff.txt)
+> for the completed 2022–2023 products and
+> [the pressure-height experiment plan](pressure_height_feature_experiment_plan.txt)
+> for the current metadata and terrain audit. The elevation channel actually used
+> in `rtma_ok_gridded_2022_2023/urma/elev_vars_ok.npy` was verified value-for-value
+> against `nam_smarttopoconus2p5_OK.grb2` (geometrical height in metres), rather than
+> being an unresolved choice of ERA5 or URMA terrain. The plan records exact paths.
+
 **Project:** AI RTMA-OK surface analysis (Aardvark encoder, Oklahoma 2.5 km domain)
 **Configuration:** `--obs_set rtma_surface`, `--era5_mode rtma_ok_sfc`, `--time_freq 1H`, grid
 configuration `aardvark/grid_config_ok.yaml`

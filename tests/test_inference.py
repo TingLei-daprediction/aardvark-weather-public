@@ -164,6 +164,9 @@ class InferenceTests(unittest.TestCase):
                 folder / row["prediction_file"], allow_pickle=False
             ) as archive:
                 self.assertEqual(archive["timestamp"].item(), expected_time)
+                self.assertEqual(archive["target_mode"].item(), dataset.target_mode)
+                self.assertEqual(archive["channel_order"].tolist(), ["tas", "sh"])
+                self.assertEqual(archive["run_id"].item(), folder.name)
                 self.assertEqual(archive["prediction"].shape, (1, 2, 3, 2))
                 np.testing.assert_allclose(
                     archive["prediction"], archive["target"] + 0.5, equal_nan=True

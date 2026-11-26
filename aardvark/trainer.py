@@ -5,6 +5,8 @@ import json
 from background_normalization import check_checkpoint_normalization, compare_manifests
 from increment_data import atomic_json, check_target_checkpoint
 from physical_metrics import physical_metric_sums, finalize_physical_metrics
+from pressure_height import check_pressure_height_checkpoint, pressure_height_metadata
+from temperature_observations import CHECKPOINT_KEY, check_temperature_checkpoint
 
 import numpy as np
 import torch
@@ -53,6 +55,18 @@ class DDPTrainer:
         self.best_loss = 1000
         self.test_loader = test_loader
         self.resume_training = resume_training
+        self.pressure_height = getattr(
+            model, "pressure_height", pressure_height_metadata("off")
+        )
+        for dataset in (train_loader.dataset, val_loader.dataset):
+            check_pressure_height_checkpoint(
+                {
+                    "pressure_height": getattr(
+                        dataset, "pressure_height", pressure_height_metadata("off")
+                    )
+                },
+                self.pressure_height,
+            )
         if inference_only and (
             resume_training or not os.path.isfile(weights_path or "")
         ):
@@ -84,7 +98,24 @@ class DDPTrainer:
                     "validation dataset is missing background normalization metadata"
                 )
             compare_manifests(self.background_normalization, val_normalization)
+        self.temperature_observation_input = getattr(
+            train_loader.dataset, CHECKPOINT_KEY, None
+        )
+        check_temperature_checkpoint(
+            {CHECKPOINT_KEY: self.temperature_observation_input},
+            getattr(val_loader.dataset, CHECKPOINT_KEY, None),
+        )
         checkpoint = self._load_weights_if_provided(weights_path)
+        if self.rank == 0:
+            temperature_path = os.path.join(save_path, f"{CHECKPOINT_KEY}.json")
+            if os.path.isfile(temperature_path):
+                with open(temperature_path, encoding="utf-8") as stream:
+                    check_temperature_checkpoint(
+                        {CHECKPOINT_KEY: json.load(stream)},
+                        self.temperature_observation_input,
+                    )
+            if self.temperature_observation_input is not None:
+                atomic_json(temperature_path, self.temperature_observation_input)
         if self.rank == 0 and self.target_normalization is not None:
             target_path = os.path.join(save_path, "target_normalization.json")
             if os.path.isfile(target_path):
@@ -162,6 +193,11 @@ class DDPTrainer:
             )
             return None
         checkpoint = torch.load(weights_path, map_location="cpu")
+        check_temperature_checkpoint(checkpoint, getattr(self, CHECKPOINT_KEY, None))
+        check_pressure_height_checkpoint(
+            checkpoint,
+            getattr(self, "pressure_height", pressure_height_metadata("off")),
+        )
         check_checkpoint_normalization(
             checkpoint,
             self.background_normalization,
@@ -237,11 +273,17 @@ class DDPTrainer:
             "optimizer_state_dict": self.opt.state_dict(),
             "loss": loss,
             "best_loss": self.best_loss,
+            "pressure_height": getattr(
+                self, "pressure_height", pressure_height_metadata("off")
+            ),
         }
         if self.background_normalization is not None:
             state["background_normalization"] = self.background_normalization
         if self.target_normalization is not None:
             state["target_normalization"] = self.target_normalization
+        temperature_input = getattr(self, CHECKPOINT_KEY, None)
+        if temperature_input is not None:
+            state[CHECKPOINT_KEY] = temperature_input
         if hasattr(self, "scheduler"):
             state["scheduler_state_dict"] = self.scheduler.state_dict()
         return state

@@ -36,6 +36,8 @@ from grid_config import (
 from month_manifest import format_months, read_month_manifest
 from physical_metrics import require_even_validation
 from inference import run_inference
+from pressure_height import validate_pressure_height_mode
+from temperature_observations import validate_temperature_input
 
 
 sys.path.append("../npw/data")
@@ -88,14 +90,18 @@ def expected_in_channels_assimilation(
     two_frames,
     climatology_channels=24,
     obs_set="all",
+    pressure_height_mode="off",
 ):
+    validate_pressure_height_mode(pressure_height_mode)
+    if pressure_height_mode == "feature" and (obs_set != "rtma_surface" or two_frames):
+        raise ValueError("pressure height features require single-frame rtma_surface")
     # convDeepSet encoders output density + value per channel (2x).
     aux_total = (
         4 + climatology_channels + 5
     )  # elev vars + climatology + aux time channels
     if obs_set == "rtma_surface":
         # RTMA Phase 1: HadISD surface obs (5 vars x 2) + aux only; single frame.
-        return 2 * 5 + aux_total
+        return 2 * 5 + aux_total + int(pressure_height_mode == "feature")
     amsua = 2 * amsua_channels
     amsub = 2 * amsub_channels
     hirs = 2 * hirs_channels
@@ -143,6 +149,15 @@ def main(rank, world_size, output_dir, args):
     master_port = args.master_port
     lead_time = args.lead_time
     era5_mode = args.era5_mode
+    if args.pressure_height_mode == "feature" and not (
+        args.mode == "assimilation"
+        and args.obs_set == "rtma_surface"
+        and args.time_freq == "1H"
+        and not args.two_frames
+    ):
+        raise ValueError(
+            "--pressure_height_mode feature requires single-frame RTMA hourly assimilation"
+        )
     if args.obs_set == "rtma_surface" and bool(args.two_frames):
         raise ValueError(
             "--obs_set rtma_surface currently supports only --two_frames 0"
@@ -220,6 +235,9 @@ def main(rank, world_size, output_dir, args):
             time_freq=args.time_freq,
             obs_set=args.obs_set,
             obs_norm_mode=args.obs_norm_mode,
+            pressure_height_mode=args.pressure_height_mode,
+            temperature_obs_input=args.temperature_obs_input,
+            temperature_obs_manifest=args.temperature_obs_manifest,
             background_mode=args.background_mode,
             background_input=args.background_input,
             selected_months=args.assim_train_months_resolved,
@@ -248,6 +266,9 @@ def main(rank, world_size, output_dir, args):
                 time_freq=args.time_freq,
                 obs_set=args.obs_set,
                 obs_norm_mode=args.obs_norm_mode,
+                pressure_height_mode=args.pressure_height_mode,
+                temperature_obs_input=args.temperature_obs_input,
+                temperature_obs_manifest=args.temperature_obs_manifest,
                 background_mode=args.background_mode,
                 background_input=args.background_input,
                 selected_months=args.assim_val_months_resolved,
@@ -424,6 +445,7 @@ def main(rank, world_size, output_dir, args):
             two_frames=bool(args.two_frames),
             climatology_channels=getattr(train_dataset, "climatology_channels", 24),
             obs_set=args.obs_set,
+            pressure_height_mode=args.pressure_height_mode,
         )
         expected_model_in_channels = None
         if args.mode == "assimilation":
@@ -477,6 +499,7 @@ def main(rank, world_size, output_dir, args):
             int_x=args.int_x,
             int_y=args.int_y,
             obs_set=args.obs_set,
+            pressure_height_mode=args.pressure_height_mode,
         )
 
         # Cross-check: the model's grid files (model_data_path) and the dataset's grid files
@@ -645,6 +668,23 @@ if __name__ == "__main__":
         "'monthly' uses station-aligned mean/std vectors for each RTMA month.",
     )
     parser.add_argument(
+        "--temperature_obs_input",
+        choices=["value", "departure"],
+        default="value",
+        help="Temperature station input. Departure requires --temperature_obs_manifest.",
+    )
+    parser.add_argument(
+        "--temperature_obs_manifest",
+        help="Temperature preprocessing manifest supplying a shared A/B mask and fitting norms.",
+    )
+    parser.add_argument(
+        "--pressure_height_mode",
+        default="off",
+        choices=["off", "feature"],
+        help="'off' preserves original inputs; 'feature' appends OB_HGT - MDL_HGT "
+        "(scaled by 20 m) from external hourly pressure-aligned height memmaps.",
+    )
+    parser.add_argument(
         "--background_mode",
         default="daily_00z",
         choices=["daily_00z", "hourly"],
@@ -706,6 +746,21 @@ if __name__ == "__main__":
     parser.add_argument("--downscaling_lead_time", type=int)
     parser.add_argument("--var", default=None)
     args = parser.parse_args()
+    try:
+        validate_temperature_input(
+            args.temperature_obs_input,
+            args.temperature_obs_manifest,
+            args.mode == "assimilation"
+            and args.obs_set == "rtma_surface"
+            and args.time_freq == "1H"
+            and not args.two_frames
+            and not args.diff,
+            args.obs_norm_mode,
+        )
+    except ValueError as error:
+        parser.error(str(error))
+    if args.temperature_obs_manifest:
+        args.temperature_obs_manifest = os.path.abspath(args.temperature_obs_manifest)
 
     if args.inference_only:
         if (
@@ -777,6 +832,12 @@ if __name__ == "__main__":
 
     # Create results directory
     output_dir = args.output_dir
+    if args.inference_only and os.path.exists(output_dir):
+        if not os.path.isdir(output_dir) or os.listdir(output_dir):
+            parser.error(
+                "--inference_only requires a new or empty --output_dir; "
+                "existing run metadata must not be overwritten"
+            )
     if not os.path.exists(output_dir):
         os.mkdir(output_dir)
 

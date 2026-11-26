@@ -11,6 +11,7 @@ from background_normalization import (
 import pandas as pd
 import torch
 from torch.utils.data import Dataset
+from pressure_height import pressure_height_metadata, validate_pressure_height_mode
 from increment_data import (
     TARGET_FORMAT,
     check_training_months,
@@ -20,6 +21,11 @@ from increment_data import (
     verify_increment_sources,
 )
 
+from temperature_observations import (
+    load_temperature_manifest,
+    open_temperature_month,
+    validate_temperature_input,
+)
 from loader_utils_new import *
 from data_shapes import *
 from grid_config import (
@@ -112,6 +118,9 @@ class WeatherDataset(Dataset):
         background_input="normalized",
         target_mode="analysis",
         verify_increment_hashes=False,
+        pressure_height_mode="off",
+        temperature_obs_input="value",
+        temperature_obs_manifest=None,
     ):
 
         super().__init__()
@@ -156,6 +165,35 @@ class WeatherDataset(Dataset):
             self.time_freq
         )
         self.monthly = self.surface_only and self.time_freq in ("15min", "1H")
+        validate_temperature_input(
+            temperature_obs_input,
+            temperature_obs_manifest,
+            self.monthly and time_freq == "1H" and not diff,
+            obs_norm_mode,
+        )
+        self.temperature_observation_input = None
+        self.temperature_eligible_by_month = {}
+        if temperature_obs_manifest:
+            (
+                self.temperature_product_dir,
+                self.temperature_manifest,
+                self.temperature_observation_input,
+            ) = load_temperature_manifest(
+                temperature_obs_manifest,
+                self.data_path,
+                era5_mode,
+                temperature_obs_input,
+                background_mode,
+            )
+        validate_pressure_height_mode(pressure_height_mode)
+        self.pressure_height_mode = pressure_height_mode
+        self.pressure_height = pressure_height_metadata(pressure_height_mode)
+        if pressure_height_mode == "feature" and not (
+            self.monthly and self.time_freq == "1H"
+        ):
+            raise ValueError(
+                "pressure_height_mode feature requires --obs_set rtma_surface --time_freq 1H"
+            )
         validate_target_mode(
             target_mode, self.monthly, time_freq, background_mode, bool(diff)
         )
@@ -967,10 +1005,43 @@ class WeatherDataset(Dataset):
                     f"{stations} stations, expected {frames_expected}; coordinates and "
                     "values for each month must use the same station ordering/count"
                 )
-            values[key] = np.memmap(
-                path, dtype="float32", mode="r", shape=(frames_expected, stations)
-            )
+            shape = (frames_expected, stations)
+            values[key] = np.memmap(path, dtype="float32", mode="r", shape=shape)
+            if var == "tas" and self.temperature_observation_input is not None:
+                departure, eligible = open_temperature_month(
+                    self.temperature_product_dir,
+                    self.temperature_manifest,
+                    {**coord_paths, "observation": path},
+                    shape,
+                    self.data_path,
+                    self.era5_mode,
+                    year,
+                    month,
+                )
+                self.temperature_eligible_by_month[key] = eligible
+                if self.temperature_observation_input["mode"] == "departure":
+                    values[key] = departure
         return coordinates, altitudes, values, max_stations
+
+    def _load_pressure_height(self):
+        """Read external hourly metre differences in exactly the pressure station order."""
+        heights = {}
+        for (year, month), pressure in self.hadisd_y[2].items():
+            path = os.path.join(
+                self.data_path,
+                "hadisd_processed",
+                f"psl_dz_gsi_1h_{year}-{month:02d}.memmap",
+            )
+            if not os.path.isfile(path):
+                raise FileNotFoundError(
+                    f"pressure_height_mode feature requires {path}; prepare OB_HGT - "
+                    "MDL_HGT in metres externally, with the pressure file's hour/station order"
+                )
+            assert_memmap_size("pressure height", path, pressure.shape)
+            heights[(year, month)] = np.memmap(
+                path, dtype="float32", mode="r", shape=pressure.shape
+            )
+        return heights
 
     def _load_obs_norms_monthly(self, var, mode, coordinates):
         """Load station-aligned mean/std vectors for each monthly observation network."""
@@ -1069,9 +1140,21 @@ class WeatherDataset(Dataset):
         if not self.monthly:
             self.hadisd_index_offset = self.offsets["hadisd"][self.start_date]
 
+        if self.pressure_height_mode == "feature":
+            self.pressure_height_by_month = self._load_pressure_height()
+
         self.hadisd_means = []
         self.hadisd_stds = []
         for var_index, var in enumerate(hadisd_vars):
+            if var == "tas" and self.temperature_observation_input is not None:
+                stats = self.temperature_observation_input["normalization"]
+                if self.temperature_observation_input["mode"] == "departure":
+                    mean, std = 0.0, stats["departure_scale_K"]
+                else:
+                    mean, std = stats["value_mean_K"], stats["value_std_K"]
+                self.hadisd_means.append(self.to_tensor(np.array([mean])))
+                self.hadisd_stds.append(self.to_tensor(np.array([std])))
+                continue
             if self.monthly and self.obs_norm_mode == "monthly":
                 mean, std = self._load_obs_norms_monthly(
                     var, mode, self.hadisd_x[var_index]
@@ -1233,6 +1316,9 @@ class WeatherDatasetAssimilation(WeatherDataset):
         target_mode="analysis",
         verify_increment_hashes=False,
         include_physical_targets=False,
+        pressure_height_mode="off",
+        temperature_obs_input="value",
+        temperature_obs_manifest=None,
     ):
 
         super().__init__(
@@ -1256,6 +1342,9 @@ class WeatherDatasetAssimilation(WeatherDataset):
             sample_stride=sample_stride,
             target_mode=target_mode,
             verify_increment_hashes=verify_increment_hashes,
+            pressure_height_mode=pressure_height_mode,
+            temperature_obs_input=temperature_obs_input,
+            temperature_obs_manifest=temperature_obs_manifest,
         )
 
         # Setup
@@ -1422,11 +1511,16 @@ class WeatherDatasetAssimilation(WeatherDataset):
         return result
 
     def check_statistics_training_months(self):
+        months = {f"{y:04d}-{m:02d}" for y, m in self._month_keys()}
         if self.target_mode == "increment":
-            check_training_months(
-                [f"{y:04d}-{m:02d}" for y, m in self._month_keys()],
-                self.target_normalization,
-            )
+            check_training_months(sorted(months), self.target_normalization)
+        if self.temperature_observation_input is not None:
+            fitting_months = set(self.temperature_observation_input["training_months"])
+            if months != fitting_months:
+                raise ValueError(
+                    "temperature normalization and training months differ: "
+                    f"dataset {sorted(months)}, manifest {sorted(fitting_months)}"
+                )
 
     def get_index(self, index, prefix):
         """
@@ -1460,6 +1554,12 @@ class WeatherDatasetAssimilation(WeatherDataset):
                         f"monthly observation coordinate/value mismatch for {month_key}: "
                         f"coords={coords.shape}, values={values.shape}"
                     )
+                if var_index == 0 and self.temperature_observation_input is not None:
+                    eligible = self.temperature_eligible_by_month[month_key][
+                        frame_in_month
+                    ]
+                    coords = np.where(eligible[:, None], coords, np.nan)
+                    values = np.where(eligible, values, np.nan)
                 if self.obs_norm_mode == "monthly":
                     mean = self.hadisd_means[var_index][month_key]
                     std = self.hadisd_stds[var_index][month_key]
@@ -1529,6 +1629,15 @@ class WeatherDatasetAssimilation(WeatherDataset):
             "aux_time_{}".format(prefix): aux_time,
             "lt": torch.Tensor([self.var_start]),
         }
+        if self.pressure_height_mode == "feature":
+            height = np.asarray(
+                self.pressure_height_by_month[month_key][frame_in_month, :]
+            )
+            padded_height = np.full(
+                self.hadisd_max_stations[2], np.nan, dtype=np.float32
+            )
+            padded_height[: height.size] = height
+            task[f"pressure_height_{prefix}"] = self.to_tensor(padded_height)
         if self.include_physical_targets and self.monthly and not self.diff:
             task["physical_background_{}".format(prefix)] = self.to_tensor(
                 np.array(physical_background, copy=True)

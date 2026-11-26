@@ -26,6 +26,11 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data_root", required=True)
     parser.add_argument("--months_file", required=True, help="Training months only")
+    parser.add_argument(
+        "--output_root",
+        type=Path,
+        help="Root for the output norm_factors directory (defaults to --data_root)",
+    )
     parser.add_argument("--era5_mode", default="rtma_ok_sfc")
     parser.add_argument(
         "--grid_config",
@@ -54,8 +59,9 @@ def main():
         else str(Path(args.grid_config).resolve())
     )
     set_active_config(load_grid_config(config_path))
-    mean_path = Path(norm_mean_path(str(data_root), args.era5_mode))
-    std_path = Path(norm_std_path(str(data_root), args.era5_mode))
+    output_root = args.output_root.resolve() if args.output_root else data_root
+    mean_path = Path(norm_mean_path(str(output_root), args.era5_mode))
+    std_path = Path(norm_std_path(str(output_root), args.era5_mode))
     if (mean_path.exists() or std_path.exists()) and not args.overwrite:
         raise FileExistsError(
             f"target norms already exist: {mean_path}, {std_path}; rerun with --overwrite "

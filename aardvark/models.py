@@ -9,6 +9,11 @@ from set_convs import convDeepSet
 from unet_wrap_padding import *
 from vit import *
 from grid_config import model_grid_x_path, model_grid_y_path
+from pressure_height import (
+    PRESSURE_HEIGHT_SCALE_M,
+    pressure_height_metadata,
+    validate_pressure_height_mode,
+)
 
 sys.path.append("../")
 
@@ -39,6 +44,7 @@ class ConvCNPWeather(nn.Module):
         int_x=256,
         int_y=128,
         obs_set="all",
+        pressure_height_mode="off",
     ):
 
         super().__init__()
@@ -46,6 +52,15 @@ class ConvCNPWeather(nn.Module):
         self.device = device
         # obs_set: "all" = full Aardvark encoder stack; "rtma_surface" = HadISD surface obs only.
         self.obs_set = obs_set
+        validate_pressure_height_mode(pressure_height_mode)
+        if pressure_height_mode == "feature" and (
+            mode != "assimilation" or obs_set != "rtma_surface" or two_frames
+        ):
+            raise ValueError(
+                "pressure_height_mode feature requires single-frame rtma_surface assimilation"
+            )
+        self.pressure_height_mode = pressure_height_mode
+        self.pressure_height = pressure_height_metadata(pressure_height_mode)
 
         if (
             expected_in_channels is not None
@@ -79,16 +94,10 @@ class ConvCNPWeather(nn.Module):
         # Load data/target grid (Grid A) longitude-latitude locations. These files are the
         # single source of truth for the data-grid size and extent.
         self.era5_x = (
-            torch.from_numpy(
-                np.load(model_grid_x_path(self.data_path))
-            ).float()
-            / 360
+            torch.from_numpy(np.load(model_grid_x_path(self.data_path))).float() / 360
         )
         self.era5_y = (
-            torch.from_numpy(
-                np.load(model_grid_y_path(self.data_path))
-            ).float()
-            / 360
+            torch.from_numpy(np.load(model_grid_y_path(self.data_path))).float() / 360
         )
 
         # Grid A dimensions, derived from the grid files (not hard-wired).
@@ -128,32 +137,46 @@ class ConvCNPWeather(nn.Module):
             self.cmd_init_ls, "OnToOn", density_channel=True, device=self.device
         )
         self.amsua_setconvs = [
-            convDeepSet(self.cmd_init_ls, "OnToOn", density_channel=True, device=self.device)
+            convDeepSet(
+                self.cmd_init_ls, "OnToOn", density_channel=True, device=self.device
+            )
             for _ in range(self.amsua_channels)
         ]
         self.amsub_setconvs = [
-            convDeepSet(self.cmd_init_ls, "OnToOn", density_channel=True, device=self.device)
+            convDeepSet(
+                self.cmd_init_ls, "OnToOn", density_channel=True, device=self.device
+            )
             for _ in range(self.amsub_channels)
         ]
         self.hirs_setconvs = [
-            convDeepSet(self.cmd_init_ls, "OnToOn", density_channel=True, device=self.device)
+            convDeepSet(
+                self.cmd_init_ls, "OnToOn", density_channel=True, device=self.device
+            )
             for _ in range(self.hirs_channels)
         ]
 
         self.sat_setconvs = [
-            convDeepSet(self.cmd_init_ls, "OnToOn", density_channel=True, device=self.device)
+            convDeepSet(
+                self.cmd_init_ls, "OnToOn", density_channel=True, device=self.device
+            )
             for _ in range(N_SAT_VARS)
         ]
         self.hadisd_setconvs = [
-            convDeepSet(self.cmd_init_ls, "OffToOn", density_channel=True, device=self.device)
+            convDeepSet(
+                self.cmd_init_ls, "OffToOn", density_channel=True, device=self.device
+            )
             for _ in range(N_HADISD_VARS)
         ]
         self.icoads_setconvs = [
-            convDeepSet(self.cmd_init_ls, "OffToOn", density_channel=True, device=self.device)
+            convDeepSet(
+                self.cmd_init_ls, "OffToOn", density_channel=True, device=self.device
+            )
             for _ in range(N_ICOADS_VARS)
         ]
         self.igra_setconvs = [
-            convDeepSet(self.cmd_init_ls, "OffToOn", density_channel=True, device=self.device)
+            convDeepSet(
+                self.cmd_init_ls, "OffToOn", density_channel=True, device=self.device
+            )
             for _ in range(24)
         ]
 
@@ -198,17 +221,38 @@ class ConvCNPWeather(nn.Module):
         """
 
         encodings = []
+        pressure_height_encoding = None
         for channel in range(len(self.hadisd_setconvs)):
+            coords = task["x_context_hadisd_{}".format(prefix)][channel]
+            wt = task["y_context_hadisd_{}".format(prefix)][channel].unsqueeze(1)
+            if self.pressure_height_mode == "feature" and channel == 2:
+                height = task[f"pressure_height_{prefix}"]
+                if height.shape != wt[:, 0].shape:
+                    raise ValueError(
+                        "pressure and pressure_height must have matching shapes"
+                    )
+                wt = torch.stack([wt[:, 0], height / PRESSURE_HEIGHT_SCALE_M], dim=1)
+                valid = torch.isfinite(wt).all(dim=1) & torch.isfinite(coords).all(
+                    dim=1
+                )
+                # Density is built from feature 0, so mask BOTH values together.
+                wt = wt.masked_fill(~valid.unsqueeze(1), float("nan"))
+                coords = coords.masked_fill(~valid.unsqueeze(1), float("nan"))
             encodings.append(
                 self.hadisd_setconvs[channel](
                     x_in=[
-                        task["x_context_hadisd_{}".format(prefix)][channel][:, 0, :],
-                        task["x_context_hadisd_{}".format(prefix)][channel][:, 1, :],
+                        coords[:, 0, :],
+                        coords[:, 1, :],
                     ],
-                    wt=task["y_context_hadisd_{}".format(prefix)][channel].unsqueeze(1),
+                    wt=wt,
                     x_out=self.int_grid,
                 )
             )
+            if self.pressure_height_mode == "feature" and channel == 2:
+                pressure_height_encoding = encodings[-1][:, 2:3]
+                encodings[-1] = encodings[-1][:, :2]
+        if pressure_height_encoding is not None:
+            encodings.append(pressure_height_encoding)
         encodings = torch.cat(encodings, dim=1)
         return encodings
 
@@ -339,7 +383,8 @@ class ConvCNPWeather(nn.Module):
             torch.isnan(task["ascat_{}".format(prefix)])
         ] = 0
         e = nn.functional.interpolate(
-            task["ascat_{}".format(prefix)].permute(0, 3, 1, 2), size=(self.nlon, self.nlat)
+            task["ascat_{}".format(prefix)].permute(0, 3, 1, 2),
+            size=(self.nlon, self.nlat),
         )
         e = torch.flip(e, dims=[-1])
         return e
@@ -351,7 +396,8 @@ class ConvCNPWeather(nn.Module):
 
         task["iasi_{}".format(prefix)][torch.isnan(task["iasi_{}".format(prefix)])] = 0
         e = nn.functional.interpolate(
-            task["iasi_{}".format(prefix)].permute(0, 3, 1, 2), size=(self.nlon, self.nlat)
+            task["iasi_{}".format(prefix)].permute(0, 3, 1, 2),
+            size=(self.nlon, self.nlat),
         )
         e = torch.flip(e, dims=[-1])
         return e
@@ -396,6 +442,11 @@ class ConvCNPWeather(nn.Module):
                     )
                     * task["aux_time_current"].unsqueeze(-1).unsqueeze(-1),
                 ]
+                if self.pressure_height_mode == "feature":
+                    # Preserve positions of ALL original channels, including static/time.
+                    height_encoding = encodings[0][:, -1:]
+                    encodings[0] = encodings[0][:, :-1]
+                    encodings.append(height_encoding)
             elif not self.two_frames:
                 encodings = [
                     self.encoder_iasi(task, "current"),
@@ -458,7 +509,9 @@ class ConvCNPWeather(nn.Module):
                 for i, enc in enumerate(encodings):
                     print(f"[DEBUG] encodings[{i}] shape: {tuple(enc.shape)}")
                 self._debug_encoding_shapes = True
-            if self.debug_nan_checks and not getattr(self, "_debug_encoding_nans", False):
+            if self.debug_nan_checks and not getattr(
+                self, "_debug_encoding_nans", False
+            ):
                 for i, enc in enumerate(encodings):
                     enc_nan = torch.isnan(enc).sum().item()
                     enc_inf = torch.isinf(enc).sum().item()
@@ -529,11 +582,15 @@ class ConvCNPWeather(nn.Module):
         if np.logical_and(
             self.mode == "assimilation", self.decoder == "vit_assimilation"
         ):
-            x = nn.functional.interpolate(x.permute(0, 3, 1, 2), size=(self.nlon, self.nlat))
+            x = nn.functional.interpolate(
+                x.permute(0, 3, 1, 2), size=(self.nlon, self.nlat)
+            )
             return x.permute(0, 3, 2, 1)
 
         elif self.mode == "forecast":
-            x = nn.functional.interpolate(x, size=(self.nlon, self.nlat)).permute(0, 2, 3, 1)
+            x = nn.functional.interpolate(x, size=(self.nlon, self.nlat)).permute(
+                0, 2, 3, 1
+            )
             return x.permute(0, 2, 1, 3)
 
         return x

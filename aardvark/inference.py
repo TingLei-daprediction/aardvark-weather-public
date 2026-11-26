@@ -25,6 +25,12 @@ def run_inference(model, loader, loss_function, output_dir, rank=0, world_size=1
     if len(dataset) == 0:
         raise ValueError("empty inference dataset")
     model.eval()
+    run_path = os.path.normpath(output_dir)
+    run_id = os.path.basename(
+        os.path.dirname(run_path)
+        if os.path.basename(run_path) == "inference"
+        else run_path
+    )
     channels = dataset.var_end - dataset.var_start
     channel_order = dataset.background_normalization["channel_order"][
         dataset.var_start : dataset.var_end
@@ -98,6 +104,9 @@ def run_inference(model, loader, loss_function, output_dir, rank=0, world_size=1
                         sample_index=sample_index,
                         timestamp=timestamp,
                         loss=loss,
+                        target_mode=dataset.target_mode,
+                        channel_order=np.asarray(channel_order),
+                        run_id=run_id,
                         **{name: value[sample_slice] for name, value in arrays.items()},
                     )
                     row = dict(
@@ -145,6 +154,7 @@ def run_inference(model, loader, loss_function, output_dir, rank=0, world_size=1
         nonfinite_loss_count=int(sample_count - finite_losses),
         loss_aggregation="arithmetic mean of per-sample configured loss in normalized target space",
         target_mode=dataset.target_mode,
+        run_id=run_id,
         channel_order=channel_order,
         spatial_weighting="uniform",
         array_axis_order=["sample", "lat", "lon", "channel"],

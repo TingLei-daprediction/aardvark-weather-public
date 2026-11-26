@@ -62,6 +62,7 @@ from increment_data import (
     check_training_months,
 )
 from month_manifest import read_month_manifest, format_months
+from pressure_height import validate_pressure_height_mode
 
 OBS_VARS = ["tas", "sh", "psl", "u", "v"]
 
@@ -192,6 +193,20 @@ def main():
     era5_mode = flags.get("era5_mode", "rtma_ok_sfc")
     time_freq = flags.get("time_freq", "1H")
     obs_norm_mode = flags.get("obs_norm_mode", "static")
+    pressure_height_mode = flags.get("pressure_height_mode", "off")
+    try:
+        validate_pressure_height_mode(pressure_height_mode)
+    except ValueError as exc:
+        err(str(exc))
+    if pressure_height_mode == "feature" and (
+        flags.get("mode") != "assimilation"
+        or flags.get("obs_set") != "rtma_surface"
+        or time_freq != "1H"
+        or flags.get("two_frames", "0") != "0"
+    ):
+        err(
+            "pressure_height_mode feature requires single-frame RTMA hourly assimilation"
+        )
     if obs_norm_mode not in ("static", "monthly"):
         err(f"--obs_norm_mode has unsupported value {obs_norm_mode!r}")
     for name, val in [
@@ -319,6 +334,12 @@ def main():
 
     print("\n== Per-month target + background memmaps ==")
     ch = channels or 5
+    if pressure_height_mode == "feature":
+        expected = 10 + 4 + ch + 5 + 1
+        if "in_channels" in flags and flags["in_channels"] != str(expected):
+            err(
+                f"height-feature input channels must be {expected}, got {flags['in_channels']}"
+            )
     background_mode = flags.get("background_mode", "daily_00z")
     if background_mode not in ("daily_00z", "hourly"):
         err(f"--background_mode has unsupported value {background_mode!r}")
@@ -441,6 +462,16 @@ def main():
                 n * 4,
                 f"obs {var} {tag}",
             )
+            if var == "psl" and pressure_height_mode == "feature":
+                height_path = os.path.join(
+                    data_path, "hadisd_processed", f"psl_dz_gsi_1h_{tag}.memmap"
+                )
+                check_memmap(
+                    height_path,
+                    days_in_month(y, m) * frames_per_day,
+                    n * 4,
+                    f"pressure height {tag}",
+                )
             if obs_norm_mode == "monthly":
                 for stat in ("mean", "std"):
                     norm_path = os.path.join(
