@@ -36,10 +36,10 @@ class convDeepSet(nn.Module):
 
     def pw_dists2(self, a, b):
 
-        norms_a = torch.sum(a**2, axis=-1)[..., :, None]
-        norms_b = torch.sum(b**2, axis=-1)[..., None, :]
-
-        return norms_a + norms_b - 2 * torch.matmul(a, b.permute(0, 2, 1))
+        # Subtract before squaring: expanded norms lose small separations between
+        # nearby float32 coordinates (notably longitude/360 near 0.73).
+        differences = a.unsqueeze(-2) - b.unsqueeze(-3)
+        return torch.sum(differences**2, dim=-1)
 
     def forward(self, x_in, wt, x_out):
 
